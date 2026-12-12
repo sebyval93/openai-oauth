@@ -5,10 +5,15 @@ import type {
 	ServerResponse,
 } from "node:http"
 import type { AddressInfo } from "node:net"
+import { APICallError, RetryError } from "ai"
 import type { ChatRequest, JsonValue, UsageLike } from "./types.js"
 
 export const DEFAULT_HOST = "127.0.0.1"
 export const DEFAULT_PORT = 10531
+
+// Codex returns no reasoning text unless a summary is asked for. Chat
+// completions always ask, so clients that show thinking have something to show.
+export const REASONING_SUMMARY = "auto"
 
 const jsonHeaders = {
 	"content-type": "application/json; charset=utf-8",
@@ -67,6 +72,57 @@ export const toErrorResponse = (
 		},
 		status,
 	)
+
+const readUpstreamErrorMessage = (
+	responseBody: string | undefined,
+): string | undefined => {
+	if (!responseBody) {
+		return undefined
+	}
+
+	try {
+		const parsed: unknown = JSON.parse(responseBody)
+		if (!isRecord(parsed)) {
+			return undefined
+		}
+
+		const candidates = [
+			parsed.detail,
+			isRecord(parsed.error) ? parsed.error.message : parsed.error,
+			parsed.message,
+		]
+		return candidates.find(
+			(value): value is string => typeof value === "string" && value.length > 0,
+		)
+	} catch {
+		return responseBody.length <= 300 ? responseBody : undefined
+	}
+}
+
+/**
+ * Describes a failed model call so that the client sees what Codex answered
+ * (status and reason) instead of a bare "Bad Request" behind an HTTP 500.
+ */
+export const describeModelError = (
+	error: unknown,
+): { message: string; status: number; type: string } => {
+	const cause = RetryError.isInstance(error) ? error.lastError : error
+
+	if (APICallError.isInstance(cause)) {
+		return {
+			message: readUpstreamErrorMessage(cause.responseBody) ?? cause.message,
+			status: cause.statusCode ?? 502,
+			type: "upstream_error",
+		}
+	}
+
+	return {
+		message:
+			cause instanceof Error ? cause.message : "Unexpected server error.",
+		status: 500,
+		type: "server_error",
+	}
+}
 
 export const mapFinishReason = (
 	finishReason: string | undefined,

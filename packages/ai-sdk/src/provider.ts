@@ -58,6 +58,29 @@ const mergeProviderMetadata = (
 	return merged
 }
 
+// Every Codex model is a reasoning model, but @ai-sdk/openai only recognises
+// the model ids it shipped with (o-series, gpt-5*). For anything newer it
+// forwards temperature/top_p, which Codex rejects, and drops reasoningEffort.
+// Callers can still opt out with `forceReasoning: false`.
+const withReasoningModelDefaults = <
+	T extends Parameters<LanguageModelV3["doStream"]>[0],
+>(
+	options: T,
+): T => {
+	const openai = options.providerOptions?.openai
+	if (openai?.forceReasoning !== undefined) {
+		return options
+	}
+
+	return {
+		...options,
+		providerOptions: {
+			...options.providerOptions,
+			openai: { ...openai, forceReasoning: true },
+		},
+	}
+}
+
 class CodexResponsesLanguageModel implements LanguageModelV3 {
 	readonly specificationVersion = "v3" as const
 	readonly provider: string
@@ -73,13 +96,13 @@ class CodexResponsesLanguageModel implements LanguageModelV3 {
 	doStream(
 		options: Parameters<LanguageModelV3["doStream"]>[0],
 	): ReturnType<LanguageModelV3["doStream"]> {
-		return this.model.doStream(options)
+		return this.model.doStream(withReasoningModelDefaults(options))
 	}
 
 	async doGenerate(
 		options: Parameters<LanguageModelV3["doGenerate"]>[0],
 	): Promise<Awaited<ReturnType<LanguageModelV3["doGenerate"]>>> {
-		const streamResult = await this.model.doStream(options)
+		const streamResult = await this.doStream(options)
 		const reader = streamResult.stream.getReader()
 
 		const content: Array<LanguageModelV3Content> = []

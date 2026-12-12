@@ -1,12 +1,19 @@
 import type { OpenAIOAuthProvider } from "@openai-oauth/ai-sdk"
-import { streamText } from "ai"
+import { streamText, type TextStreamPart, type ToolSet } from "ai"
 import {
 	createToolSet,
 	toModelMessages,
 	toToolChoice,
 } from "./chat-messages.js"
 import { emitRequestLog } from "./logging.js"
-import { mapFinishReason, sseHeaders, toUsage } from "./shared.js"
+import {
+	describeModelError,
+	mapFinishReason,
+	REASONING_SUMMARY,
+	sseHeaders,
+	toErrorResponse,
+	toUsage,
+} from "./shared.js"
 import type {
 	ChatRequest,
 	OpenAIOAuthServerLogEvent,
@@ -49,6 +56,8 @@ export const streamChatCompletions = async (
 ): Promise<Response> => {
 	const toolIndexes = new Map<string, number>()
 	const toolsWithDeltas = new Set<string>()
+	let hasReasoning = false
+	let reasoningNeedsSeparator = false
 	const created = Math.floor(Date.now() / 1000)
 	const id = `chatcmpl_${crypto.randomUUID()}`
 	const result = streamText({
@@ -69,9 +78,55 @@ export const streamChatCompletions = async (
 			openai: {
 				parallelToolCalls: request.parallel_tool_calls,
 				reasoningEffort: request.reasoning_effort,
+				reasoningSummary: REASONING_SUMMARY,
 			},
 		},
+		// Failures are reported through the "error" stream part below; the SDK
+		// default would also dump the whole error object to the console.
+		onError: () => {},
 	})
+
+	// Hold the response back until Codex has accepted or refused the request
+	// ("start" is emitted before the upstream call, everything else after it).
+	// A refusal can then be answered with its real status and reason instead of
+	// a 200 stream that breaks off without a word.
+	const parts = result.fullStream[Symbol.asyncIterator]()
+	const buffered: Array<TextStreamPart<ToolSet>> = []
+	while (true) {
+		const next = await parts.next()
+		if (next.done) {
+			break
+		}
+
+		if (next.value.type === "error") {
+			const failure = describeModelError(next.value.error)
+			emitRequestLog(logContext.logger, {
+				type: "chat_error",
+				requestId: logContext.requestId,
+				path: "/v1/chat/completions",
+				durationMs: Date.now() - logContext.startedAt,
+				message: failure.message,
+			})
+			await parts.return?.()
+			return toErrorResponse(failure.message, failure.status, failure.type)
+		}
+
+		buffered.push(next.value)
+		if (next.value.type !== "start") {
+			break
+		}
+	}
+
+	async function* remainingParts() {
+		yield* buffered
+		while (true) {
+			const next = await parts.next()
+			if (next.done) {
+				return
+			}
+			yield next.value
+		}
+	}
 
 	const stream = new ReadableStream<Uint8Array>({
 		async start(controller) {
@@ -87,8 +142,40 @@ export const streamChatCompletions = async (
 				}),
 			)
 
-			for await (const part of result.fullStream) {
+			for await (const part of remainingParts()) {
 				switch (part.type) {
+					// Codex only gives out summaries of its reasoning, one block per
+					// thought. They go out the way chat frontends read thinking from
+					// OpenAI-compatible servers: `delta.reasoning_content`.
+					case "reasoning-start":
+						reasoningNeedsSeparator = hasReasoning
+						break
+					case "reasoning-delta":
+						if (part.text.length === 0) {
+							break
+						}
+						controller.enqueue(
+							encodeSse({
+								id,
+								object: "chat.completion.chunk",
+								created,
+								model: request.model,
+								choices: [
+									{
+										index: 0,
+										delta: {
+											reasoning_content: reasoningNeedsSeparator
+												? `\n\n${part.text}`
+												: part.text,
+										},
+										finish_reason: null,
+									},
+								],
+							}),
+						)
+						hasReasoning = true
+						reasoningNeedsSeparator = false
+						break
 					case "text-delta":
 						controller.enqueue(
 							encodeSse({

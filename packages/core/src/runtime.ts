@@ -18,6 +18,16 @@ const DEFAULT_CODEX_INSTRUCTIONS = ""
 const MODEL_CATALOG_TTL_MS = 5 * 60 * 1000
 const MODEL_CATALOG_FAILURE_TTL_MS = 60 * 1000
 const RESPONSES_LITE_HEADER = "x-openai-internal-codex-responses-lite"
+// Codex answers any of these with HTTP 400 "Unsupported parameter: <name>".
+// Chat frontends (SillyTavern, Open WebUI, ...) send them on every request, so
+// they are dropped instead of failing the whole request.
+const UNSUPPORTED_CODEX_PARAMETERS = [
+	"max_output_tokens",
+	"temperature",
+	"top_p",
+	"presence_penalty",
+	"frequency_penalty",
+] as const
 
 export type FetchFunction = typeof fetch
 
@@ -577,6 +587,42 @@ const addEncryptedReasoningContent = (include: unknown): string[] => {
 	return values
 }
 
+const REASONING_EFFORT_ORDER = [
+	"none",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+	"ultra",
+]
+
+// Codex refuses an effort the model does not list (no current model takes
+// "minimal", which chat frontends send for their lowest setting). Use the
+// nearest level the model does support instead of failing the request.
+const toSupportedReasoningEffort = (
+	effort: string,
+	supported: string[] | undefined,
+): string => {
+	const requested = REASONING_EFFORT_ORDER.indexOf(effort)
+	if (!supported?.length || supported.includes(effort) || requested === -1) {
+		return effort
+	}
+
+	let nearest = effort
+	let nearestDistance = Number.POSITIVE_INFINITY
+	for (const candidate of supported) {
+		const index = REASONING_EFFORT_ORDER.indexOf(candidate)
+		const distance = Math.abs(index - requested)
+		if (index !== -1 && distance < nearestDistance) {
+			nearest = candidate
+			nearestDistance = distance
+		}
+	}
+	return nearest
+}
+
 const applyModelDefaults = (
 	normalized: Record<string, unknown>,
 	modelInfo: CodexModelInfo | undefined,
@@ -593,6 +639,12 @@ const applyModelDefaults = (
 		modelInfo.defaultReasoningLevel !== undefined
 	) {
 		reasoning.effort = modelInfo.defaultReasoningLevel
+	}
+	if (typeof reasoning.effort === "string") {
+		reasoning.effort = toSupportedReasoningEffort(
+			reasoning.effort,
+			modelInfo.supportedReasoningLevels,
+		)
 	}
 	if (modelInfo.useResponsesLite) {
 		reasoning.context = "all_turns"
@@ -659,7 +711,9 @@ const normalizeCodexResponsesBodyInternal = (
 	if (options.forceStream) {
 		normalized.stream = true
 	}
-	delete normalized.max_output_tokens
+	for (const parameter of UNSUPPORTED_CODEX_PARAMETERS) {
+		delete normalized[parameter]
+	}
 	return normalized
 }
 

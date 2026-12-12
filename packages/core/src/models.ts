@@ -18,6 +18,7 @@ export type CodexModelInfo = {
 	defaultVerbosity?: string
 	defaultReasoningLevel?: string
 	defaultReasoningSummary?: string
+	supportedReasoningLevels?: string[]
 	supportsParallelToolCalls?: boolean
 	availableInPlans?: string[]
 	raw: Record<string, unknown>
@@ -79,6 +80,11 @@ const toCodexModelInfo = (value: unknown): CodexModelInfo | undefined => {
 		defaultVerbosity: optionalString(value.default_verbosity),
 		defaultReasoningLevel: optionalString(value.default_reasoning_level),
 		defaultReasoningSummary: optionalString(value.default_reasoning_summary),
+		supportedReasoningLevels: Array.isArray(value.supported_reasoning_levels)
+			? value.supported_reasoning_levels
+					.map((level) => (isRecord(level) ? level.effort : level))
+					.filter((effort): effort is string => typeof effort === "string")
+			: undefined,
 		supportsParallelToolCalls: optionalBoolean(
 			value.supports_parallel_tool_calls,
 		),

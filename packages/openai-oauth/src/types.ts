@@ -137,6 +137,7 @@ export type RunningOpenAIOAuthServer = {
 
 export type ChatCompletionResultShape = {
 	text: string
+	reasoning: Array<{ text: string }>
 	finishReason: string
 	toolCalls: Array<{
 		toolCallId: string

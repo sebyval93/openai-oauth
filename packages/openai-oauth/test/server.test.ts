@@ -364,6 +364,235 @@ describe("openai oauth server", () => {
 		})
 	})
 
+	// Model ids newer than the pinned AI SDK knows (gpt-6.x) used to be treated
+	// as non-reasoning models: sampling settings went upstream, where Codex
+	// rejects them, and reasoning_effort was dropped.
+	test("drops sampling settings and keeps a supported reasoning effort for unknown model ids", async () => {
+		const authFilePath = await createAuthFile()
+		let upstreamBody: Record<string, unknown> = {}
+		const handler = createOpenAIOAuthFetchHandler({
+			authFilePath,
+			codexVersion: "0.144.1",
+			ensureFresh: false,
+			fetch: async (input, init) => {
+				if (String(input).includes("/backend-api/codex/models?")) {
+					return Response.json({
+						models: [
+							{
+								slug: "gpt-6.3-astra",
+								supported_reasoning_levels: [
+									{ effort: "low" },
+									{ effort: "medium" },
+								],
+							},
+						],
+					})
+				}
+
+				upstreamBody = JSON.parse(String(init?.body))
+				return new Response(
+					[
+						'data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-6.3-astra","created_at":1735689600}}',
+						"",
+						'data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-6.3-astra","created_at":1735689600,"status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":2}}}',
+						"",
+						"",
+					].join("\n"),
+					{ headers: { "Content-Type": "text/event-stream" } },
+				)
+			},
+		})
+
+		const response = await handler(
+			new Request("http://localhost/v1/chat/completions", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					model: "gpt-6.3-astra",
+					messages: [
+						{ role: "system", content: "be brief" },
+						{ role: "user", content: "say hello" },
+					],
+					temperature: 0.9,
+					top_p: 0.95,
+					presence_penalty: 0,
+					max_tokens: 300,
+					// Not offered by the model: the nearest supported level is used.
+					reasoning_effort: "minimal",
+				}),
+			}),
+		)
+
+		expect(response.status, await response.clone().text()).toBe(200)
+		expect(upstreamBody).not.toHaveProperty("temperature")
+		expect(upstreamBody).not.toHaveProperty("top_p")
+		expect(upstreamBody).not.toHaveProperty("max_output_tokens")
+		expect(upstreamBody.reasoning).toMatchObject({ effort: "low" })
+
+		await fs.rm(path.dirname(authFilePath), { recursive: true, force: true })
+	})
+
+	// Chat frontends fill their "thinking" box from delta.reasoning_content;
+	// without a requested summary Codex sends no reasoning text at all.
+	test("asks for a reasoning summary and streams it as reasoning_content", async () => {
+		const authFilePath = await createAuthFile()
+		let upstreamBody: Record<string, unknown> = {}
+		const event = (data: Record<string, unknown>) =>
+			`data: ${JSON.stringify(data)}\n`
+		const handler = createOpenAIOAuthFetchHandler({
+			authFilePath,
+			codexVersion: "0.144.1",
+			ensureFresh: false,
+			fetch: async (input, init) => {
+				if (String(input).includes("/backend-api/codex/models?")) {
+					return Response.json({ models: [{ slug: "gpt-6.3-astra" }] })
+				}
+
+				upstreamBody = JSON.parse(String(init?.body))
+				return new Response(
+					[
+						event({
+							type: "response.created",
+							response: {
+								id: "resp_1",
+								model: "gpt-6.3-astra",
+								created_at: 1735689600,
+							},
+						}),
+						event({
+							type: "response.output_item.added",
+							output_index: 0,
+							item: { type: "reasoning", id: "rs_1", summary: [] },
+						}),
+						event({
+							type: "response.reasoning_summary_part.added",
+							item_id: "rs_1",
+							summary_index: 0,
+						}),
+						event({
+							type: "response.reasoning_summary_text.delta",
+							item_id: "rs_1",
+							summary_index: 0,
+							delta: "weighing options",
+						}),
+						event({
+							type: "response.reasoning_summary_part.done",
+							item_id: "rs_1",
+							summary_index: 0,
+						}),
+						event({
+							type: "response.output_item.done",
+							output_index: 0,
+							item: { type: "reasoning", id: "rs_1", summary: [] },
+						}),
+						event({
+							type: "response.output_item.added",
+							output_index: 1,
+							item: { type: "message", id: "msg_1" },
+						}),
+						event({
+							type: "response.output_text.delta",
+							item_id: "msg_1",
+							output_index: 1,
+							content_index: 0,
+							delta: "hello",
+						}),
+						event({
+							type: "response.output_item.done",
+							output_index: 1,
+							item: { type: "message", id: "msg_1" },
+						}),
+						event({
+							type: "response.completed",
+							response: {
+								id: "resp_1",
+								model: "gpt-6.3-astra",
+								created_at: 1735689600,
+								status: "completed",
+								output: [],
+								usage: { input_tokens: 3, output_tokens: 2 },
+							},
+						}),
+						"",
+					].join("\n"),
+					{ headers: { "Content-Type": "text/event-stream" } },
+				)
+			},
+		})
+
+		const response = await handler(
+			new Request("http://localhost/v1/chat/completions", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					model: "gpt-6.3-astra",
+					messages: [{ role: "user", content: "say hello" }],
+					stream: true,
+				}),
+			}),
+		)
+
+		const deltas = (await response.text())
+			.split("\n")
+			.filter((line) => line.startsWith("data: {"))
+			.map((line) => JSON.parse(line.slice(6)).choices?.[0]?.delta ?? {})
+
+		expect(upstreamBody.reasoning).toMatchObject({ summary: "auto" })
+		expect(
+			deltas.flatMap((delta) =>
+				Object.entries(delta).filter(([key]) => key !== "role"),
+			),
+		).toEqual([
+			["reasoning_content", "weighing options"],
+			["content", "hello"],
+		])
+
+		await fs.rm(path.dirname(authFilePath), { recursive: true, force: true })
+	})
+
+	// A refused streaming request used to answer 200 and then break the
+	// connection, so the chat frontend had nothing to show.
+	test("answers a refused streaming chat request with the upstream status and reason", async () => {
+		const authFilePath = await createAuthFile()
+		const handler = createOpenAIOAuthFetchHandler({
+			authFilePath,
+			codexVersion: "0.144.1",
+			ensureFresh: false,
+			fetch: async (input) => {
+				if (String(input).includes("/backend-api/codex/models?")) {
+					return Response.json({ models: [{ slug: "gpt-6.3-astra" }] })
+				}
+
+				return Response.json(
+					{ detail: "Unsupported parameter: something" },
+					{ status: 400 },
+				)
+			},
+		})
+
+		const response = await handler(
+			new Request("http://localhost/v1/chat/completions", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					model: "gpt-6.3-astra",
+					messages: [{ role: "user", content: "say hello" }],
+					stream: true,
+				}),
+			}),
+		)
+
+		expect(response.status).toBe(400)
+		await expect(response.json()).resolves.toEqual({
+			error: {
+				message: "Unsupported parameter: something",
+				type: "upstream_error",
+			},
+		})
+
+		await fs.rm(path.dirname(authFilePath), { recursive: true, force: true })
+	})
+
 	test("rejects previous_response_id on the stateless responses endpoint", async () => {
 		const authFilePath = await createAuthFile()
 		const fetch = vi.fn()

@@ -8,8 +8,10 @@ import {
 import { streamChatCompletions } from "./chat-stream.js"
 import { emitRequestLog } from "./logging.js"
 import {
+	describeModelError,
 	isRecord,
 	mapFinishReason,
+	REASONING_SUMMARY,
 	summarizeChatRequest,
 	toErrorResponse,
 	toJsonResponse,
@@ -38,6 +40,11 @@ const toChatCompletionResponse = (
 		},
 	}))
 
+	const reasoning = result.reasoning
+		.map((part) => part.text)
+		.filter((text) => text.length > 0)
+		.join("\n\n")
+
 	return toJsonResponse({
 		id: `chatcmpl_${crypto.randomUUID()}`,
 		object: "chat.completion",
@@ -49,6 +56,7 @@ const toChatCompletionResponse = (
 				message: {
 					role: "assistant",
 					content: result.text.length > 0 ? result.text : null,
+					reasoning_content: reasoning.length > 0 ? reasoning : undefined,
 					tool_calls: toolCalls.length > 0 ? toolCalls : undefined,
 				},
 				finish_reason: mapFinishReason(result.finishReason),
@@ -112,6 +120,7 @@ export const handleChatCompletionsRequest = async (
 				openai: {
 					parallelToolCalls: body.parallel_tool_calls,
 					reasoningEffort: body.reasoning_effort,
+					reasoningSummary: REASONING_SUMMARY,
 				},
 			},
 		})
@@ -129,14 +138,14 @@ export const handleChatCompletionsRequest = async (
 
 		return toChatCompletionResponse(result, body)
 	} catch (error) {
+		const failure = describeModelError(error)
 		emitRequestLog(logger, {
 			type: "chat_error",
 			requestId,
 			path: "/v1/chat/completions",
 			durationMs: Date.now() - startedAt,
-			message:
-				error instanceof Error ? error.message : "Unexpected server error.",
+			message: failure.message,
 		})
-		throw error
+		return toErrorResponse(failure.message, failure.status, failure.type)
 	}
 }

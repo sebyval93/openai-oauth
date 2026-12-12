@@ -60,15 +60,19 @@ afterEach(() => {
 })
 
 describe("normalizeCodexResponsesBody", () => {
-	test("adds an empty-string fallback, disables store, and strips max_output_tokens", () => {
+	test("adds an empty-string fallback, disables store, and strips parameters Codex rejects", () => {
 		const normalized = normalizeCodexResponsesBody({
 			model: "gpt-5.2",
 			max_output_tokens: 128,
+			temperature: 0.9,
+			top_p: 0.95,
 		})
 
 		expect(normalized.instructions).toBe("")
 		expect(normalized.store).toBe(false)
 		expect("max_output_tokens" in normalized).toBe(false)
+		expect("temperature" in normalized).toBe(false)
+		expect("top_p" in normalized).toBe(false)
 	})
 
 	test("preserves caller-provided instructions and always disables storage", () => {

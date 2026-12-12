@@ -149,6 +149,7 @@ export const toRunningMessage = (baseUrl: string): string =>
 
 export const installCliWarningLogger = (): void => {
 	let hasLoggedWarningSystemMessage = false
+	const loggedWarnings = new Set<string>()
 
 	globalThis.AI_SDK_LOG_WARNINGS = ({ warnings, provider, model }) => {
 		if (warnings.length === 0) {
@@ -163,8 +164,19 @@ export const installCliWarningLogger = (): void => {
 			)
 		}
 
+		// A chat frontend repeats the same ignored settings (temperature, top_p,
+		// stop strings) on every message; say it once, not once per message.
 		for (const warning of warnings) {
-			console.warn(formatWarningMessage(warning as CliWarning, provider, model))
+			const message = formatWarningMessage(
+				warning as CliWarning,
+				provider,
+				model,
+			)
+			if (loggedWarnings.has(message)) {
+				continue
+			}
+			loggedWarnings.add(message)
+			console.warn(message)
 		}
 	}
 }
